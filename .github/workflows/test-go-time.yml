@@ -9,45 +9,56 @@ jobs:
     runs-on: ubuntu-latest
 
     services:
-      windmill:
-        image: ghcr.io/windmill-labs/windmill-ee:dev
-        ports:
-          - 8000:8000
-        env:
-          DATABASE_URL: postgres://postgres:changeme@postgres:5432/windmill?sslmode=disable
-          MODE: server
-        options: >-
-          --health-cmd "curl -f http://localhost:8000/api/version || exit 1"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 10
-
       postgres:
         image: postgres:16
         env:
           POSTGRES_PASSWORD: changeme
           POSTGRES_DB: windmill
+        ports:
+          - 5432:5432
         options: >-
           --health-cmd pg_isready
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
 
+      windmill:
+        image: ghcr.io/windmill-labs/windmill:main
+        ports:
+          - 8000:8000
+        env:
+          DATABASE_URL: postgres://postgres:changeme@postgres:5432/windmill?sslmode=disable
+          MODE: server
+          PORT: "8000"
+        options: >-
+          --health-cmd "curl -f http://localhost:8000/api/version || exit 1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 20
+          --health-start-period 30s
+
       windmill_worker:
-        image: ghcr.io/windmill-labs/windmill-ee:dev
+        image: ghcr.io/windmill-labs/windmill:main
         env:
           DATABASE_URL: postgres://postgres:changeme@postgres:5432/windmill?sslmode=disable
           MODE: worker
           WORKER_GROUP: default
 
     steps:
-      - name: Wait for services
-        run: sleep 10
+      - name: Wait for services to stabilize
+        run: sleep 15
 
       - name: Test API is up
         run: |
-          curl -f http://localhost:8000/api/version
-          echo ""
+          for i in {1..30}; do
+            if curl -sf http://localhost:8000/api/version; then
+              echo ""
+              echo "API is up!"
+              break
+            fi
+            echo "Waiting for API... ($i)"
+            sleep 2
+          done
 
       - name: Login and get token
         id: auth
@@ -60,7 +71,6 @@ jobs:
 
       - name: Create workspace
         run: |
-          # Check if exists
           EXISTS=$(curl -s -X POST http://localhost:8000/api/workspaces/exists \
             -H "Authorization: Bearer ${{ steps.auth.outputs.token }}" \
             -H "Content-Type: application/json" \
@@ -76,6 +86,22 @@ jobs:
             echo "Workspace exists"
           fi
 
+      - name: Wait for worker to be ready
+        run: |
+          echo "Waiting for worker to register..."
+          for i in {1..60}; do
+            WORKERS=$(curl -s "http://localhost:8000/api/workers/list?ping_since=60" \
+              -H "Authorization: Bearer ${{ steps.auth.outputs.token }}")
+            COUNT=$(echo "$WORKERS" | jq 'length')
+            if [ "$COUNT" -gt "0" ]; then
+              echo "Worker registered! Count: $COUNT"
+              echo "$WORKERS" | jq '.[0].worker'
+              break
+            fi
+            echo "Waiting for worker... ($i)"
+            sleep 2
+          done
+
       - name: Create Go script
         run: |
           SCRIPT='package inner
@@ -90,7 +116,6 @@ jobs:
 
           echo "Script hash: $HASH"
 
-          # Wait for deployment
           echo "Waiting for script deployment..."
           for i in {1..60}; do
             STATUS=$(curl -s "http://localhost:8000/api/w/test/scripts/deployment_status/h/$HASH" \
@@ -119,7 +144,7 @@ jobs:
           DURATION=$(( (END - START) / 1000000 ))
 
           echo "Result: $RESULT"
-          echo "First run (cold) duration: ${DURATION}ms"
+          echo "::notice::First run (cold) duration: ${DURATION}ms"
 
       - name: Run Go script and measure time (second run - warm)
         run: |
@@ -136,7 +161,7 @@ jobs:
           DURATION=$(( (END - START) / 1000000 ))
 
           echo "Result: $RESULT"
-          echo "Second run (warm) duration: ${DURATION}ms"
+          echo "::notice::Second run (warm) duration: ${DURATION}ms"
 
       - name: Run Go script and measure time (third run)
         run: |
@@ -153,4 +178,4 @@ jobs:
           DURATION=$(( (END - START) / 1000000 ))
 
           echo "Result: $RESULT"
-          echo "Third run duration: ${DURATION}ms"
+          echo "::notice::Third run duration: ${DURATION}ms"
